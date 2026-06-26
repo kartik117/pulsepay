@@ -15,7 +15,7 @@ from pulsepay.messaging.kafka_client import KafkaEventProducer
 from pulsepay.messaging.topics import Topics
 from pulsepay.metrics import payments_received_total
 from pulsepay.models.schemas import PaymentRequest
-from pulsepay.storage.db import SessionLocal, init_db
+from pulsepay.storage.db import SessionLocal
 from pulsepay.storage.repository import PaymentRepository
 
 logger = logging.getLogger(__name__)
@@ -23,7 +23,6 @@ logger = logging.getLogger(__name__)
 
 @asynccontextmanager
 async def lifespan(app: FastAPI):
-    init_db()
     app.state.redis = redis.from_url(settings.redis_url, decode_responses=True)
     app.state.idempotency = IdempotencyStore(app.state.redis, settings.idempotency_ttl_seconds)
     app.state.producer = KafkaEventProducer(settings.kafka_bootstrap_servers)

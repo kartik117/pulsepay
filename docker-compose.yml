@@ -1,0 +1,130 @@
+services:
+  postgres:
+    image: postgres:16-alpine
+    environment:
+      POSTGRES_USER: pulsepay
+      POSTGRES_PASSWORD: pulsepay
+      POSTGRES_DB: pulsepay
+    ports: ["5432:5432"]
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U pulsepay"]
+      interval: 5s
+      timeout: 5s
+      retries: 10
+
+  redis:
+    image: redis:7-alpine
+    ports: ["6379:6379"]
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 5s
+      timeout: 5s
+      retries: 10
+
+  # Kafka-API-compatible single-node broker. Picked over real Kafka so the
+  # stack doesn't also need a Zookeeper container -- redpanda speaks the
+  # same wire protocol aiokafka already talks to, so none of the service
+  # code knows the difference.
+  redpanda:
+    image: redpandadata/redpanda:v24.2.18
+    command:
+      - redpanda
+      - start
+      - --smp=1
+      - --memory=512M
+      - --overprovisioned
+      - --node-id=0
+      - --kafka-addr=PLAINTEXT://0.0.0.0:9092
+      - --advertise-kafka-addr=PLAINTEXT://redpanda:9092
+    ports: ["9092:9092"]
+    healthcheck:
+      test: ["CMD", "rpk", "cluster", "health", "--exit-when-healthy"]
+      interval: 5s
+      timeout: 5s
+      retries: 24
+
+  # Runs schema creation exactly once, before any of the five app
+  # services start. See src/pulsepay/migrate.py for why this is its own
+  # step instead of each service calling init_db() on its own startup.
+  migrate:
+    build: .
+    command: python -m pulsepay.migrate
+    environment:
+      PULSEPAY_DATABASE_URL: postgresql+psycopg://pulsepay:pulsepay@postgres:5432/pulsepay
+    depends_on:
+      postgres: { condition: service_healthy }
+    restart: "no"
+
+  gateway:
+    build: .
+    command: uvicorn pulsepay.services.gateway.main:app --host 0.0.0.0 --port 8000
+    environment:
+      PULSEPAY_DATABASE_URL: postgresql+psycopg://pulsepay:pulsepay@postgres:5432/pulsepay
+      PULSEPAY_REDIS_URL: redis://redis:6379/0
+      PULSEPAY_KAFKA_BOOTSTRAP_SERVERS: redpanda:9092
+      PULSEPAY_FRAUD_SERVICE_URL: http://fraud:8000
+    ports: ["8001:8000"]
+    depends_on:
+      migrate: { condition: service_completed_successfully }
+      redis: { condition: service_healthy }
+      redpanda: { condition: service_healthy }
+
+  fraud:
+    build: .
+    command: uvicorn pulsepay.services.fraud.main:app --host 0.0.0.0 --port 8000
+    environment:
+      PULSEPAY_REDIS_URL: redis://redis:6379/0
+    ports: ["8002:8000"]
+    depends_on:
+      redis: { condition: service_healthy }
+
+  payment:
+    build: .
+    command: python -m pulsepay.services.payment.main
+    environment:
+      PULSEPAY_DATABASE_URL: postgresql+psycopg://pulsepay:pulsepay@postgres:5432/pulsepay
+      PULSEPAY_KAFKA_BOOTSTRAP_SERVERS: redpanda:9092
+      PULSEPAY_FRAUD_SERVICE_URL: http://fraud:8000
+    ports: ["8003:8000"]
+    depends_on:
+      migrate: { condition: service_completed_successfully }
+      redpanda: { condition: service_healthy }
+
+  notification:
+    build: .
+    command: python -m pulsepay.services.notification.main
+    environment:
+      PULSEPAY_DATABASE_URL: postgresql+psycopg://pulsepay:pulsepay@postgres:5432/pulsepay
+      PULSEPAY_KAFKA_BOOTSTRAP_SERVERS: redpanda:9092
+    ports: ["8004:8000"]
+    depends_on:
+      migrate: { condition: service_completed_successfully }
+      redpanda: { condition: service_healthy }
+
+  audit:
+    build: .
+    command: python -m pulsepay.services.audit.main
+    environment:
+      PULSEPAY_DATABASE_URL: postgresql+psycopg://pulsepay:pulsepay@postgres:5432/pulsepay
+      PULSEPAY_KAFKA_BOOTSTRAP_SERVERS: redpanda:9092
+    ports: ["8005:8000"]
+    depends_on:
+      migrate: { condition: service_completed_successfully }
+      redpanda: { condition: service_healthy }
+
+  prometheus:
+    image: prom/prometheus:latest
+    volumes:
+      - ./observability/prometheus.yml:/etc/prometheus/prometheus.yml:ro
+    ports: ["9090:9090"]
+
+  grafana:
+    image: grafana/grafana:latest
+    environment:
+      GF_SECURITY_ADMIN_PASSWORD: pulsepay
+      GF_AUTH_ANONYMOUS_ENABLED: "true"
+      GF_AUTH_ANONYMOUS_ORG_ROLE: Viewer
+    volumes:
+      - ./observability/grafana/provisioning:/etc/grafana/provisioning:ro
+    ports: ["3000:3000"]
+    depends_on: [prometheus]

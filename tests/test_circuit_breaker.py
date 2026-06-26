@@ -7,7 +7,8 @@ import httpx
 import pytest
 from aiobreaker import CircuitBreaker
 
-from pulsepay.circuit_breaker import FraudServiceUnavailable, call_fraud_service
+from pulsepay.circuit_breaker import FraudServiceUnavailable, _LoggingListener, call_fraud_service
+from pulsepay.metrics import circuit_breaker_state_changes_total
 
 
 def _ok_response(payment_id, risk_score=0.1):
@@ -69,3 +70,28 @@ async def test_breaker_half_opens_after_timeout_and_recovers_on_success():
     result = await call_fraud_service(client, breaker, uuid4(), "cust-1", Decimal("10"))
     assert result.risk_score == 0.1
     assert calls["n"] == 2  # the half-open trial call did reach the transport
+
+
+@pytest.mark.asyncio
+async def test_logging_listener_handles_real_state_objects_without_raising():
+    """Regression test for a bug only found by tripping a live breaker:
+    aiobreaker hands the listener CircuitClosedState/CircuitOpenState
+    *objects*, not the CircuitBreakerState enum directly, so `.name` on
+    the object itself raises AttributeError. None of the tests above
+    attach a listener, so they couldn't have caught this -- this one
+    specifically exercises _LoggingListener the way make_fraud_breaker()
+    actually wires it up.
+    """
+
+    def always_fails(request):
+        return httpx.Response(503)
+
+    client = httpx.AsyncClient(transport=httpx.MockTransport(always_fails))
+    breaker = CircuitBreaker(fail_max=1, timeout_duration=timedelta(seconds=60), name="test", listeners=[_LoggingListener()])
+
+    before = circuit_breaker_state_changes_total.labels(new_state="OPEN")._value.get()
+    with pytest.raises(FraudServiceUnavailable):
+        await call_fraud_service(client, breaker, uuid4(), "cust-1", Decimal("10"))
+    after = circuit_breaker_state_changes_total.labels(new_state="OPEN")._value.get()
+
+    assert after == before + 1

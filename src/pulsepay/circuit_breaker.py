@@ -27,6 +27,7 @@ import httpx
 from aiobreaker import CircuitBreaker, CircuitBreakerError, CircuitBreakerListener
 
 from pulsepay.config import settings
+from pulsepay.metrics import circuit_breaker_state_changes_total
 from pulsepay.models.schemas import FraudCheckResult
 
 logger = logging.getLogger(__name__)
@@ -37,8 +38,19 @@ class FraudServiceUnavailable(Exception):
 
 
 class _LoggingListener(CircuitBreakerListener):
+    """aiobreaker passes state *objects* (CircuitClosedState,
+    CircuitOpenState, ...) to this callback, not the CircuitBreakerState
+    enum directly -- each wraps the enum value in its own `.state`
+    attribute. Calling `.name` on the object itself raises AttributeError;
+    found by actually tripping the breaker against a live container, since
+    no unit test exercised this listener (the breaker tests construct a
+    bare CircuitBreaker with no listeners attached).
+    """
+
     def state_change(self, cb, old_state, new_state):
-        logger.warning("circuit breaker %s: %s -> %s", cb.name, old_state.name, new_state.name)
+        old_name, new_name = old_state.state.name, new_state.state.name
+        logger.warning("circuit breaker %s: %s -> %s", cb.name, old_name, new_name)
+        circuit_breaker_state_changes_total.labels(new_state=new_name).inc()
 
 
 def make_fraud_breaker() -> CircuitBreaker:

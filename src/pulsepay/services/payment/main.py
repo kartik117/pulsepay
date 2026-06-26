@@ -11,14 +11,13 @@ from pulsepay.config import settings
 from pulsepay.messaging.kafka_client import KafkaEventConsumer, KafkaEventProducer
 from pulsepay.messaging.topics import Topics
 from pulsepay.services.payment.processor import PaymentProcessor
-from pulsepay.storage.db import SessionLocal, init_db
+from pulsepay.storage.db import SessionLocal
 
 logging.basicConfig(level=logging.INFO)
 logger = logging.getLogger(__name__)
 
 
 async def run() -> None:
-    init_db()
     start_http_server(8000)
 
     producer = KafkaEventProducer(settings.kafka_bootstrap_servers)

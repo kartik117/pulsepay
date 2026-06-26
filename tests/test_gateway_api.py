@@ -21,10 +21,9 @@ class FakeProducer:
 
 @pytest.fixture
 def client(monkeypatch, session_factory):
-    # The real lifespan calls init_db() against the Postgres engine and
-    # starts a real Kafka producer -- neither exists in the test
-    # environment, so both get swapped for fakes scoped to this test.
-    monkeypatch.setattr(gateway_main, "init_db", lambda: None)
+    # The real lifespan starts a real Kafka producer and a real Redis
+    # connection -- neither exists in the test environment, so both get
+    # swapped for fakes scoped to this test.
     monkeypatch.setattr(gateway_main, "SessionLocal", session_factory)
     monkeypatch.setattr(gateway_main.redis, "from_url", lambda *a, **k: fakeredis.FakeAsyncRedis(decode_responses=True))
     monkeypatch.setattr(gateway_main, "KafkaEventProducer", FakeProducer)
