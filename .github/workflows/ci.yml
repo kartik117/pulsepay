@@ -1,0 +1,60 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+      - run: pip install -e ".[dev]"
+      - run: pytest
+      - run: ruff check .
+
+  # Every unit test mocks Postgres/Redis/Kafka, so this job is the only
+  # one that proves the five containers actually talk to each other --
+  # builds the real images and pushes one payment through the full
+  # gateway -> Kafka -> payment -> fraud -> Kafka -> notification/audit
+  # pipeline against live containers.
+  integration:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - run: docker compose up -d --build
+
+      - name: Wait for gateway
+        run: |
+          for i in $(seq 1 30); do
+            curl -sf http://localhost:8001/health && exit 0
+            sleep 2
+          done
+          echo "gateway never became healthy" >&2
+          exit 1
+
+      - name: Send a payment and verify it reaches a terminal status
+        run: |
+          set -e
+          resp=$(curl -sf -X POST http://localhost:8001/payments \
+            -H "Content-Type: application/json" \
+            -d '{"customer_id":"ci-test","amount":"42.00","currency":"USD","merchant_id":"ci"}')
+          echo "create response: $resp"
+          payment_id=$(python3 -c "import sys,json; print(json.loads('''$resp''')['payment_id'])")
+
+          for i in $(seq 1 15); do
+            status=$(curl -sf "http://localhost:8001/payments/$payment_id" | python3 -c "import sys,json; print(json.load(sys.stdin)['status'])")
+            echo "status=$status"
+            if [ "$status" = "processed" ]; then exit 0; fi
+            sleep 2
+          done
+          echo "payment never reached 'processed' within 30s" >&2
+          exit 1
+
+      - name: Dump container logs on failure
+        if: failure()
+        run: docker compose logs
